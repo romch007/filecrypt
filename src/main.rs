@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::header::Header;
+use crate::header::{Header, KdfPreset};
 use clap::{Parser, Subcommand};
 use color_eyre::eyre::Context;
 
@@ -29,6 +29,9 @@ enum Command {
     Encrypt {
         /// Path to the plaintext file
         filepath: PathBuf,
+        /// argon2id parameter preset used to derive the key from the password
+        #[arg(short, long, value_enum, default_value_t = KdfPreset::Moderate)]
+        kdf: KdfPreset,
     },
     /// Decrypt an encrypted file and produce a plaintext output to stdout
     Decrypt {
@@ -44,7 +47,7 @@ fn main() -> color_eyre::Result<()> {
 
     match args.command {
         Command::Dump { filepath } => dump_header(&filepath).wrap_err("cannot dump header")?,
-        Command::Encrypt { filepath } => encrypt(&filepath).wrap_err("cannot encrypt")?,
+        Command::Encrypt { filepath, kdf } => encrypt(&filepath, kdf).wrap_err("cannot encrypt")?,
         Command::Decrypt { filepath } => decrypt(&filepath).wrap_err("cannot decrypt")?,
     }
 
@@ -60,7 +63,7 @@ fn dump_header(filepath: &Path) -> color_eyre::Result<()> {
     Ok(())
 }
 
-fn encrypt(filepath: &Path) -> color_eyre::Result<()> {
+fn encrypt(filepath: &Path, kdf: KdfPreset) -> color_eyre::Result<()> {
     let mut input_file = File::open(filepath)
         .wrap_err_with(|| format!("cannot open input file {}", filepath.display()))?;
     let metadata = input_file.metadata()?;
@@ -78,7 +81,7 @@ fn encrypt(filepath: &Path) -> color_eyre::Result<()> {
 
     let password = utils::ask_password_confirm()?;
 
-    let header = Header::new(metadata.len())?;
+    let header = Header::new(metadata.len(), kdf)?;
     let key = header.derive_key(&password)?;
 
     let mut output_file = OpenOptions::new()

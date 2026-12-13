@@ -173,7 +173,11 @@ mod tests {
     use super::*;
 
     fn encrypt(plaintext: &[u8]) -> (Header, Vec<u8>) {
-        let header = Header::new(plaintext.len() as u64).unwrap();
+        let header = Header::new(
+            plaintext.len() as u64,
+            crate::header::KdfPreset::Interactive,
+        )
+        .unwrap();
         let key = header.derive_key("pw").unwrap();
 
         let mut encrypted = Vec::new();

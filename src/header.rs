@@ -12,6 +12,28 @@ const VERSION: u8 = 2;
 
 pub type Key = [u8; 32];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum KdfPreset {
+    /// 2 iterations, 64 MiB of memory
+    Interactive,
+    /// 3 iterations, 256 MiB of memory
+    #[default]
+    Moderate,
+    /// 4 iterations, 1 GiB of memory
+    Sensitive,
+}
+
+impl KdfPreset {
+    /// Returns `(mem_cost_kib, iterations, parallelism)`.
+    fn params(self) -> (u32, u32, u32) {
+        match self {
+            Self::Interactive => (64 * 1024, 2, 1),
+            Self::Moderate => (256 * 1024, 3, 1),
+            Self::Sensitive => (1024 * 1024, 4, 1),
+        }
+    }
+}
+
 #[derive(Debug, Archive, Serialize, Deserialize)]
 pub struct Header {
     magic: [u8; 9],
@@ -39,17 +61,17 @@ impl Header {
         self.file_len
     }
 
-    /// Creates a header with a fresh random salt and nonce and the default argon2id parameters.
-    pub fn new(file_len: u64) -> color_eyre::Result<Self> {
-        let params = argon2::Params::default();
+    /// Creates a header with a fresh random salt and nonce and the given argon2id preset.
+    pub fn new(file_len: u64, kdf: KdfPreset) -> color_eyre::Result<Self> {
+        let (mem_cost_kib, iterations, parallelism) = kdf.params();
 
         Ok(Self {
             magic: *MAGIC,
             version: VERSION,
             salt: random_bytes()?,
-            mem_cost_kib: params.m_cost(),
-            iterations: params.t_cost(),
-            parallelism: params.p_cost(),
+            mem_cost_kib,
+            iterations,
+            parallelism,
             nonce: random_bytes()?,
             file_len,
         })
@@ -120,7 +142,7 @@ mod tests {
 
     #[test]
     fn derive_key_is_deterministic() {
-        let header = Header::new(0).unwrap();
+        let header = Header::new(0, KdfPreset::Interactive).unwrap();
 
         assert_eq!(
             header.derive_key("abc").unwrap(),
@@ -134,7 +156,7 @@ mod tests {
 
     #[test]
     fn write_and_read_header() {
-        let header = Header::new(1234).unwrap();
+        let header = Header::new(1234, KdfPreset::Interactive).unwrap();
         let mut buf = Vec::new();
         header.write(&mut buf).unwrap();
         assert_eq!(buf.len(), size_of::<ArchivedHeader>());
@@ -151,5 +173,17 @@ mod tests {
             read_back.derive_key("abc").unwrap(),
             header.derive_key("abc").unwrap()
         );
+    }
+
+    #[test]
+    fn presets_are_valid_argon2_params() {
+        for preset in [
+            KdfPreset::Interactive,
+            KdfPreset::Moderate,
+            KdfPreset::Sensitive,
+        ] {
+            let (m, t, p) = preset.params();
+            argon2::Params::new(m, t, p, None).unwrap();
+        }
     }
 }
