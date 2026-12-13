@@ -78,7 +78,8 @@ fn encrypt(filepath: &Path) -> color_eyre::Result<()> {
 
     let password = utils::ask_password_confirm()?;
 
-    let (header, master_key) = Header::from_password(&password, metadata.len())?;
+    let header = Header::new(metadata.len())?;
+    let key = header.derive_key(&password)?;
 
     let mut output_file = OpenOptions::new()
         .write(true)
@@ -88,12 +89,7 @@ fn encrypt(filepath: &Path) -> color_eyre::Result<()> {
         .wrap_err_with(|| format!("cannot open output file {}", filepath.display()))?;
 
     header.write(&mut output_file)?;
-    crypto::encrypt_file(
-        &mut input_file,
-        &mut output_file,
-        master_key,
-        header.nonce(),
-    )?;
+    crypto::encrypt_file(&mut input_file, &mut output_file, &key, &header)?;
 
     Ok(())
 }
@@ -125,7 +121,7 @@ fn decrypt(filepath: &Path) -> color_eyre::Result<()> {
     let header = Header::read(&mut input_file)?;
 
     let password = utils::ask_password()?;
-    let master_key = header.decrypt_master_key(&password)?;
+    let key = header.derive_key(&password)?;
 
     let mut output_file = OpenOptions::new()
         .write(true)
@@ -134,13 +130,7 @@ fn decrypt(filepath: &Path) -> color_eyre::Result<()> {
         .open(&output_file_path)
         .wrap_err_with(|| format!("cannot open output file {}", filepath.display()))?;
 
-    crypto::decrypt_file(
-        &mut input_file,
-        &mut output_file,
-        master_key,
-        header.nonce(),
-        header.file_len(),
-    )?;
+    crypto::decrypt_file(&mut input_file, &mut output_file, &key, &header)?;
 
     Ok(())
 }

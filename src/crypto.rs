@@ -1,8 +1,8 @@
-use aes_gcm::{Aes256Gcm, KeyInit, aead::Aead, aead::Payload};
+use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use color_eyre::eyre::{bail, eyre};
 use std::io::{self, ErrorKind, Read, Write};
 
-use crate::header;
+use crate::header::{Header, Key};
 
 /// Maximum plaintext bytes per chunk.
 const CHUNK_SIZE: usize = 4096;
@@ -10,21 +10,42 @@ const TAG_SIZE: usize = 16;
 const MAX_CIPHERTEXT: usize = CHUNK_SIZE + TAG_SIZE;
 const LAST_FLAG: u32 = 1 << 31;
 
-fn chunk_nonce(header_nonce: &[u8; 12], counter: u64) -> [u8; 12] {
+fn chunk_nonce(header_nonce: &[u8; 12], counter: u64) -> Nonce {
     let mut nonce = [0u8; 12];
     nonce[..4].copy_from_slice(&header_nonce[..4]);
     let counter_bytes = counter.to_le_bytes();
     for i in 0..8 {
         nonce[4 + i] = header_nonce[4 + i] ^ counter_bytes[i];
     }
-    nonce
+    Nonce::assume_unique_for_key(nonce)
 }
 
-fn chunk_aad(counter: u64, is_last: bool) -> [u8; 9] {
-    let mut aad = [0u8; 9];
-    aad[..8].copy_from_slice(&counter.to_le_bytes());
-    aad[8] = is_last as u8;
-    aad
+/// Each chunk's AAD is the serialized header followed by the chunk counter and last-chunk flag,
+/// so tampering with any header field makes decryption fail.
+struct ChunkAad {
+    buf: Vec<u8>,
+    header_len: usize,
+}
+
+impl ChunkAad {
+    fn new(header: &Header) -> color_eyre::Result<Self> {
+        let mut buf = header.to_bytes()?.to_vec();
+        let header_len = buf.len();
+        buf.reserve(9);
+        Ok(Self { buf, header_len })
+    }
+
+    fn for_chunk(&mut self, counter: u64, is_last: bool) -> Aad<&[u8]> {
+        self.buf.truncate(self.header_len);
+        self.buf.extend_from_slice(&counter.to_le_bytes());
+        self.buf.push(is_last as u8);
+        Aad::from(self.buf.as_slice())
+    }
+}
+
+fn make_key(key: &Key) -> color_eyre::Result<LessSafeKey> {
+    let unbound = UnboundKey::new(&AES_256_GCM, key).map_err(|_| eyre!("invalid key"))?;
+    Ok(LessSafeKey::new(unbound))
 }
 
 fn fill_buf<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
@@ -42,37 +63,33 @@ fn fill_buf<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
 pub fn encrypt_file<R: Read, W: Write>(
     reader: &mut R,
     writer: &mut W,
-    key: header::MasterKey,
-    header_nonce: &[u8; 12],
+    key: &Key,
+    header: &Header,
 ) -> color_eyre::Result<()> {
-    let cipher = Aes256Gcm::new(&key.into());
-    let mut buf = [0u8; CHUNK_SIZE];
+    let key = make_key(key)?;
+    let mut aad = ChunkAad::new(header)?;
+    let mut buf = Vec::with_capacity(MAX_CIPHERTEXT);
     let mut chunk_counter = 0u64;
 
     loop {
+        buf.resize(CHUNK_SIZE, 0);
         let n = fill_buf(reader, &mut buf)?;
-        let is_last = n < buf.len();
+        buf.truncate(n);
+        let is_last = n < CHUNK_SIZE;
 
-        let nonce_bytes = chunk_nonce(header_nonce, chunk_counter);
-        let nonce = (&nonce_bytes).into();
-        let aad = chunk_aad(chunk_counter, is_last);
+        key.seal_in_place_append_tag(
+            chunk_nonce(header.nonce(), chunk_counter),
+            aad.for_chunk(chunk_counter, is_last),
+            &mut buf,
+        )
+        .map_err(|_| eyre!("encryption failed"))?;
 
-        let ciphertext = cipher
-            .encrypt(
-                nonce,
-                Payload {
-                    msg: &buf[..n],
-                    aad: &aad,
-                },
-            )
-            .map_err(|_| eyre!("encryption failed"))?;
-
-        let mut prefix = ciphertext.len() as u32;
+        let mut prefix = buf.len() as u32;
         if is_last {
             prefix |= LAST_FLAG;
         }
         writer.write_all(&prefix.to_le_bytes())?;
-        writer.write_all(&ciphertext)?;
+        writer.write_all(&buf)?;
 
         chunk_counter += 1;
         if is_last {
@@ -86,11 +103,12 @@ pub fn encrypt_file<R: Read, W: Write>(
 pub fn decrypt_file<R: Read, W: Write>(
     reader: &mut R,
     writer: &mut W,
-    key: header::MasterKey,
-    header_nonce: &[u8; 12],
-    file_len: u64,
+    key: &Key,
+    header: &Header,
 ) -> color_eyre::Result<()> {
-    let cipher = Aes256Gcm::new(&key.into());
+    let key = make_key(key)?;
+    let mut aad = ChunkAad::new(header)?;
+    let mut buf = vec![0u8; MAX_CIPHERTEXT];
     let mut chunk_counter = 0u64;
     let mut total_plaintext = 0u64;
 
@@ -107,12 +125,12 @@ pub fn decrypt_file<R: Read, W: Write>(
         let raw = u32::from_le_bytes(prefix_bytes);
         let is_last = raw & LAST_FLAG != 0;
         let len = (raw & !LAST_FLAG) as usize;
-        if len > MAX_CIPHERTEXT || len < TAG_SIZE {
+        if !(TAG_SIZE..=MAX_CIPHERTEXT).contains(&len) {
             bail!("invalid chunk length");
         }
 
-        let mut ciphertext = vec![0u8; len];
-        reader.read_exact(&mut ciphertext).map_err(|e| {
+        let ciphertext = &mut buf[..len];
+        reader.read_exact(ciphertext).map_err(|e| {
             if e.kind() == ErrorKind::UnexpectedEof {
                 eyre!("file is truncated (incomplete chunk)")
             } else {
@@ -120,21 +138,21 @@ pub fn decrypt_file<R: Read, W: Write>(
             }
         })?;
 
-        let nonce_bytes = chunk_nonce(header_nonce, chunk_counter);
-        let nonce = (&nonce_bytes).into();
-        let aad = chunk_aad(chunk_counter, is_last);
-
-        let plaintext = cipher
-            .decrypt(
-                nonce,
-                Payload {
-                    msg: &ciphertext,
-                    aad: &aad,
-                },
+        let plaintext = key
+            .open_in_place(
+                chunk_nonce(header.nonce(), chunk_counter),
+                aad.for_chunk(chunk_counter, is_last),
+                ciphertext,
             )
-            .map_err(|_| eyre!("decryption failed"))?;
+            .map_err(|_| {
+                if chunk_counter == 0 {
+                    eyre!("invalid password or corrupted file")
+                } else {
+                    eyre!("decryption failed (file is corrupted or tampered)")
+                }
+            })?;
 
-        writer.write_all(&plaintext)?;
+        writer.write_all(plaintext)?;
         total_plaintext += plaintext.len() as u64;
 
         chunk_counter += 1;
@@ -143,7 +161,7 @@ pub fn decrypt_file<R: Read, W: Write>(
         }
     }
 
-    if total_plaintext != file_len {
+    if total_plaintext != header.file_len() {
         bail!("decrypted length mismatch (file may be corrupted or tampered)");
     }
 
@@ -153,32 +171,27 @@ pub fn decrypt_file<R: Read, W: Write>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::header::Header;
 
-    fn round_trip(plaintext: &[u8]) -> Vec<u8> {
-        let (header, master_key) = Header::from_password("pw", plaintext.len() as u64).unwrap();
+    fn encrypt(plaintext: &[u8]) -> (Header, Vec<u8>) {
+        let header = Header::new(plaintext.len() as u64).unwrap();
+        let key = header.derive_key("pw").unwrap();
 
         let mut encrypted = Vec::new();
-        encrypt_file(
-            &mut &plaintext[..],
-            &mut encrypted,
-            master_key,
-            header.nonce(),
-        )
-        .unwrap();
+        encrypt_file(&mut &plaintext[..], &mut encrypted, &key, &header).unwrap();
 
-        let mk = header.decrypt_master_key("pw").unwrap();
+        (header, encrypted)
+    }
+
+    fn decrypt(header: &Header, encrypted: &[u8], password: &str) -> color_eyre::Result<Vec<u8>> {
+        let key = header.derive_key(password)?;
         let mut decrypted = Vec::new();
-        decrypt_file(
-            &mut &encrypted[..],
-            &mut decrypted,
-            mk,
-            header.nonce(),
-            header.file_len(),
-        )
-        .unwrap();
+        decrypt_file(&mut &encrypted[..], &mut decrypted, &key, header)?;
+        Ok(decrypted)
+    }
 
-        decrypted
+    fn round_trip(plaintext: &[u8]) -> Vec<u8> {
+        let (header, encrypted) = encrypt(plaintext);
+        decrypt(&header, &encrypted, "pw").unwrap()
     }
 
     #[test]
@@ -204,31 +217,33 @@ mod tests {
     }
 
     #[test]
+    fn wrong_password_is_rejected() {
+        let (header, encrypted) = encrypt(b"hello world");
+        let err = decrypt(&header, &encrypted, "wrong").unwrap_err();
+        assert!(err.to_string().contains("invalid password"));
+    }
+
+    #[test]
+    fn header_tampering_is_detected() {
+        let (header, encrypted) = encrypt(b"hello world");
+
+        let mut header_bytes = header.to_bytes().unwrap().to_vec();
+        // flip a bit in the last byte of the stored file length
+        let last = header_bytes.len() - 1;
+        header_bytes[last] ^= 1;
+        let tampered = Header::read(&mut header_bytes.as_slice()).unwrap();
+
+        assert!(decrypt(&tampered, &encrypted, "pw").is_err());
+    }
+
+    #[test]
     fn truncation_is_detected() {
         let plaintext = vec![7u8; CHUNK_SIZE * 3 + 10];
-        let (header, master_key) = Header::from_password("pw", plaintext.len() as u64).unwrap();
-
-        let mut encrypted = Vec::new();
-        encrypt_file(
-            &mut &plaintext[..],
-            &mut encrypted,
-            master_key,
-            header.nonce(),
-        )
-        .unwrap();
+        let (header, mut encrypted) = encrypt(&plaintext);
 
         encrypted.truncate(encrypted.len() - MAX_CIPHERTEXT);
 
-        let mk = header.decrypt_master_key("pw").unwrap();
-        let mut out = Vec::new();
-        let err = decrypt_file(
-            &mut &encrypted[..],
-            &mut out,
-            mk,
-            header.nonce(),
-            header.file_len(),
-        )
-        .unwrap_err();
+        let err = decrypt(&header, &encrypted, "pw").unwrap_err();
         assert!(err.to_string().contains("truncated"));
     }
 }
